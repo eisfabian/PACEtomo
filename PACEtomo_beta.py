@@ -514,10 +514,15 @@ def binStack(ts_name, factor):
             with mrcfile.open(os.path.join(curDir, ts_name), "r+") as mrc:
                 stack = mrc.data
                 voxel_size = mrc.voxel_size.x
+                orig_dtype = stack.dtype
                 # Bin stack by factor
                 stack = bin2d(stack, factor)
+                # Round and clip integer data to avoid truncation and overflow
+                if np.issubdtype(orig_dtype, np.integer):
+                    info = np.iinfo(orig_dtype)
+                    stack = np.clip(np.rint(stack), info.min, info.max)
                 # Save new stack in same file
-                mrc.set_data(stack.astype(np.int16))
+                mrc.set_data(stack.astype(orig_dtype))
                 # Update header pixel size
                 mrc.voxel_size = voxel_size * factor
             log(f"NOTE: {ts_name} was binned by {factor}. Please use saved frames to regenerate the unbinned tilt series.")
@@ -815,7 +820,7 @@ def Tilt(tilt):
         # Apply sliding offset along tilt axis throughout tilt series when collecting montage tilt series
         if tgtMontage and (tgtTrackMnt or pos != 0) and tgtMntXOffset > 0:
             mont_offset = np.array([tgtMntXOffset * 2 * (tilt - startTilt) / (maxTilt - minTilt), 0])
-            sem.ImageShiftByMicrons(mont_offset)
+            sem.ImageShiftByMicrons(*mont_offset)
         else:
             mont_offset = None
 
@@ -871,7 +876,7 @@ def Tilt(tilt):
                         sem.T()
                     elif targets[pos]["LDArea"] == "V":
                         sem.View()
-                    if targets[pos]["LDArea"] == "S":
+                    elif targets[pos]["LDArea"] == "S":
                         sem.Search()
                     else:
                         sem.R()
@@ -1004,6 +1009,8 @@ def Tilt(tilt):
         position[pos][pn]["z0"], cov = optimize.curve_fit(calcSSChange, np.vstack((position[pos][pn]["angles"], [position[pos][pn]["n0"] for i in range(0, len(position[pos][pn]["angles"]))])), position[pos][pn]["shifts"], p0=(position[pos][pn]["z0"]))
         position[pos][pn]["z0"] = position[pos][pn]["z0"][0]
 
+        cfind = None                                                                            # reset to avoid using results from previous target if CTF estimation fails
+        cplot = None
         if doCtfFind:
             try:
                 sem.NoMessageBoxOnError(1)
@@ -1026,10 +1033,11 @@ def Tilt(tilt):
 
         if refineGeo and tilt == startTilt:
             if doCtfPlotter:
-                geo[0].append(position[pos][pn]["SSX"])
-                geo[1].append(position[pos][pn]["SSY"])
-                geo[2].append(cplot[0])
-            elif doCtfFind and len(cfind) > 5:
+                if cplot is not None:
+                    geo[0].append(position[pos][pn]["SSX"])
+                    geo[1].append(position[pos][pn]["SSY"])
+                    geo[2].append(cplot[0])
+            elif doCtfFind and cfind is not None and len(cfind) > 5:
                 if cfind[5] < fitLimit:                                                         # save vectors for refineGeo only if CTF fit has reasonable resolution
                     geo[0].append(position[pos][pn]["SSX"])
                     geo[1].append(position[pos][pn]["SSY"])
@@ -1052,9 +1060,9 @@ def Tilt(tilt):
             sem.AddToAutodoc("EucentricOffset", str(position[pos][pn]["z0"]))
             if tgtMontage:
                 sem.AddToAutodoc("PixelShiftFromCenter", "0 0")
-            if doCtfFind:
+            if doCtfFind and cfind is not None:
                 sem.AddToAutodoc("CtfFind", str(cfind[0]))
-            if doCtfPlotter:
+            if doCtfPlotter and cplot is not None:
                 sem.AddToAutodoc("Ctfplotter", str(cplot[0]))
             writeAutodoc()
 
@@ -1510,7 +1518,8 @@ if not recover:
             log(f"WARNING: Target [{str(i + 1).zfill(3)}] was set to be skipped.")
             skip = True
         if "SSX" not in tgt.keys() and "stageX" in tgt.keys():                                  # if SS coords are missing but stage coords are present, calc SS coords
-            tgt["SSX"], tgt["SSY"] = s2ssMatrix @ np.array([float(tgt["stageX"]) - float(targets[0]["stageX"]), float(tgt["stageY"]) - float(targets[0]["stageY"])])
+            SSXcalc, SSYcalc = s2ssMatrix @ np.array([float(tgt["stageX"]) - float(targets[0]["stageX"]), float(tgt["stageY"]) - float(targets[0]["stageY"])])
+            tgt["SSX"], tgt["SSY"] = str(SSXcalc), str(SSYcalc)                                 # store as str like all other target values (needed for updateTargets)
         if np.linalg.norm(np.array([tgt["SSX"], tgt["SSY"]], dtype=float)) > imageShiftLimit - alignLimit:
             log(f"WARNING: Target [{str(i + 1).zfill(3)}] is too close to the image shift limit. This target will we skipped.")
             skip = True
@@ -1726,7 +1735,7 @@ else:
         plustilt -= step
         resumePN = 1                                                                            # indicator which branch was interrupted
         sem.TiltTo(plustilt)
-    if savedRun[pos][1]["angles"] != "":
+    if savedRun[resume["pos"]][1]["angles"] != "":
         realTilt = float(savedRun[resume["pos"]][1]["angles"].split(",")[-1])
         if np.floor(realTilt) % step == 0:                                                      # necessary because angles array was switched to realTilt
             lastTilt = np.floor(realTilt)

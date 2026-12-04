@@ -7,7 +7,10 @@
 # Author:       Fabian Eisenstein
 # Created:      2021/04/16
 # Revision:     v1.9.4b1
-# Last Change:  2026/12/04: added sortByLDArea to group targets by Low Dose area
+# Last Change:  2026/12/04: fixed mrcfile not being imported for binFinalStack or settings changed in targets file
+#               2026/12/04: added sortJobs to limit number of simultaneous background sorting processes
+#               2026/12/04: fixed binFinalStack and background sortByTilt accessing same file simultaneously
+#               2026/12/04: added sortByLDArea to group targets by Low Dose area
 #               2026/08/27: v1.9.3 release
 #               2026/05/13: added check for pixel sizes befor calling AlignBetweenMAgs
 #               2026/03/22: added _0_0 suffix to central montage piece
@@ -62,6 +65,7 @@ sortByLDArea    = True      # groups targets by Low Dose area (tracking target's
 
 # Output settings
 sortByTilt      = True      # sorts tilt series by tilt angle after acquisition is completed (takes additional time), requires mrcfile module
+sortJobs        = 2         # maximum number of tilt series sorted simultaneously in the background (only with SPACEtomo installed, each job needs 2-3x the stack size in RAM)
 binFinalStack   = 1         # bin factor for final saved stack after acquisition (unbinned stack will be deleted to save storage space)
 delFinalStack   = False     # delete final tilt series stacks (only keeps frames for reconstruction to save storage space) 
 doCtfFind       = False     # set to False to skip CTFfind estimation (only necessary if it causes crashes => if it does crash, SerialEM will output some troubleshoot data that you should send to David!) 
@@ -118,10 +122,12 @@ import glob
 from functools import wraps
 import numpy as np
 from scipy import optimize
-if sortByTilt: 
-    import subprocess
-    import mrcfile
-    from pathlib import Path
+import subprocess
+from pathlib import Path
+try:
+    import mrcfile                                                                              # needed for sortByTilt without SPACEtomo and for binFinalStack (imported regardless of settings, since they can be changed by the targets file)
+except ImportError:
+    mrcfile = None
 
 versionCheck = sem.IsVersionAtLeast("40200", "20240814")
 if not versionCheck and sem.IsVariableDefined("warningVersion") == 0:
@@ -404,28 +410,42 @@ def writeExtendedHeader(filename, section_data):
         mrc_file.seek(1024)
         mrc_file.write(b"".join(section_data))
 
-@retryOpen()
-def sortTS(ts_name):
-    # Check for SPACEtomo installation to run sorting in background
+def getSortCLI():
+    """Returns path to SPACEtomo CLI if the installed SPACEtomo version supports sorting, otherwise None."""
+
     try:
         import SPACEtomo
         import inspect
-        cli = Path(inspect.getfile(SPACEtomo)).parent / "CLI.py"
-        SPACEtomo_version = SPACEtomo.__version__
+        from packaging.version import Version
+        if Version(SPACEtomo.__version__) >= Version("1.3.1b19"):
+            return Path(inspect.getfile(SPACEtomo)).parent / "CLI.py"
     except ImportError:
-        SPACEtomo_version = "0.0.0"
-    
-    from packaging.version import Version
-    if Version(SPACEtomo_version) >= Version("1.3.1b19"):
-        log(f"Sorting {ts_name} by tilt angle in background using SPACEtomo...")
-        DETACHED_PROCESS = 0x00000008 # From here: https://stackoverflow.com/questions/89228/calling-an-external-command-in-python#2251026
-        try:
-            subprocess.Popen([sys.executable, cli, "sort", str(Path(curDir) / f"{ts_name}")], creationflags=DETACHED_PROCESS)
-        except ValueError:      # Creationflags only supported on Windows
-            subprocess.Popen([sys.executable, cli, "sort", str(Path(curDir) / f"{ts_name}")])
-        return
-    log(f"NOTE: Consider installing or updating SPACEtomo to sort tilt series in background!")
+        pass
+    return None
 
+def sortTSBackground(ts_names, cli, jobs):
+    """Sorts tilt series by tilt angle in background using SPACEtomo with at most jobs sorting processes at the same time."""
+
+    if not ts_names:
+        return
+    jobs = max(1, min(int(jobs), len(ts_names)))
+    log(f"Sorting {len(ts_names)} tilt series by tilt angle in background using SPACEtomo ({jobs} parallel job{'s' if jobs > 1 else ''})...")
+
+    DETACHED_PROCESS = 0x00000008 # From here: https://stackoverflow.com/questions/89228/calling-an-external-command-in-python#2251026
+    # Each worker process sorts its share of tilt series one after another (sys.argv[1] = CLI path, sys.argv[2:] = tilt series)
+    worker = "import subprocess, sys; flags = 0x00000008 if sys.platform == 'win32' else 0; [subprocess.run([sys.executable, sys.argv[1], 'sort', ts], creationflags=flags) for ts in sys.argv[2:]]"
+    for job in range(jobs):
+        cmd = [sys.executable, "-c", worker, str(cli)] + [str(Path(curDir) / ts_name) for ts_name in ts_names[job::jobs]]
+        try:
+            subprocess.Popen(cmd, creationflags=DETACHED_PROCESS)
+        except ValueError:      # Creationflags only supported on Windows
+            subprocess.Popen(cmd)
+
+@retryOpen()
+def sortTS(ts_name):
+    if mrcfile is None:
+        log(f"WARNING: mrcfile module is not installed! {ts_name} was not sorted by tilt angle.")
+        return
     log(f"Sorting {ts_name} by tilt angle...")
     if os.path.exists(os.path.join(curDir, ts_name + ".mdoc")):
         # Read mdoc file
@@ -482,6 +502,9 @@ def bin2d(img, factor):
 
 @retryOpen()
 def binStack(ts_name, factor):
+    if mrcfile is None:
+        log(f"WARNING: mrcfile module is not installed! {ts_name} was not binned.")
+        return
     factor = int(factor)
     log(f"Binning {ts_name} by {factor}...")
     if checkFrames(ts_name):
@@ -1171,6 +1194,11 @@ if tgtMntSize[0] % 2 != 1 or tgtMntSize[1] % 2 != 1:
     if tgtMntSize[0] % 2 != 1: tgtMntSize[0] += 1
     if tgtMntSize[1] % 2 != 1: tgtMntSize[1] += 1
     print(f"WARNING: Montage size must be odd to accommodate image on target center. Montage size will be adjusted to: {tgtMntSize}")
+if mrcfile is None and not delFinalStack:
+    if binFinalStack > 1:
+        log("WARNING: mrcfile module is not installed! Tilt series stacks will not be binned (binFinalStack).")
+    if sortByTilt and getSortCLI() is None:
+        log("WARNING: mrcfile module is not installed! Tilt series stacks will not be sorted by tilt angle (sortByTilt).")
 
 ### Recovery data
 recoverInput = 0
@@ -1778,12 +1806,17 @@ if delFinalStack:
             os.remove(target["tsfile"])
             log(f"NOTE: {target['tsfile']} was deleted. Please use saved frames to generate the tilt series.")
 else:
-    if sortByTilt or binFinalStack > 1:
+    if binFinalStack > 1:                                                                       # bin all stacks before sorting, since sorting might run in background (SPACEtomo) and would otherwise access the same file simultaneously
         for target in targets:
-            if sortByTilt:
+            binStack(target["tsfile"], binFinalStack)
+    if sortByTilt:
+        sortCLI = getSortCLI()
+        if sortCLI is not None:
+            sortTSBackground([target["tsfile"] for target in targets], sortCLI, sortJobs)
+        else:
+            log(f"NOTE: Consider installing or updating SPACEtomo to sort tilt series in background!")
+            for target in targets:
                 sortTS(target["tsfile"])
-            if binFinalStack > 1:
-                binStack(target["tsfile"], binFinalStack)
 
 totalTime = round(sem.ReportClock() / 60, 1)
 perTime = round(totalTime / len(position), 1)

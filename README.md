@@ -248,6 +248,7 @@ PACEtomo runs a grouped dose-symmetric tilt scheme. Before starting the PACEtomo
 | Setting | Default | Description |
 | ------- | ------- | ----------- |
 | `sortByTilt` | `True` | The tilt series stacks are saved in order of acquisition. If you want to resort the stacks by tilt angle after acquisition, set `sortByTilt = True`. This will also resort the accompanying mdoc files, but keep unsorted versions for dose filtering considerations. |
+| `sortJobs` | `2` | *Beta only ([PACEtomo_beta.py](PACEtomo_beta.py)).* If [SPACEtomo](https://github.com/eisfabian/SPACEtomo) is installed, tilt series are sorted in the background after acquisition. `sortJobs` sets the maximum number of tilt series sorted at the same time. Lower this value on computers with limited memory. Without SPACEtomo, tilt series are sorted one after another within SerialEM. |
 | `binFinalStack` | `1` | If greater `1`, only a binned version of the final tilt stack will be saved to save storage space. |
 | `delFinalStack` | `False` | If `True`, the final tilt stack will be deleted after acquisition to save storage space. In this case you rely on your saved frames to recreate your tilt stack. |
 | `doCtfFind` | `False` | CTF estimation is done for every Record image and the defocus is written to the .mdoc file. In PACEtomo, CTF estimation is only used for `refineGeo`. CTFfind is integrated in SerialEM and is used when `doCtfFind = True`. It is fast, but not very reliable especially at higher tilt angles. |
